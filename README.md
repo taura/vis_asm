@@ -37,6 +37,10 @@ cuobjdump -sass sum.cubin > sum.sass
 vis-asm sum.sass sum_kernel
 ```
 
+The output is `<asm_stem>_<function>.svg` (and `.dot`) next to the
+assembly file; `-o NAME` writes `NAME.svg` and `NAME.dot` instead (e.g.,
+`vis-asm chase.sass 'chase<1>' -o chase1`).
+
 ## Requirements
 
 - Python >= 3.8

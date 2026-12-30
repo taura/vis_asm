@@ -798,55 +798,78 @@ def _analyze(lines, fmt, fun_name, src=None):
     return blocks, edges, label
 
 
-def vis_asm_fun(a_asm, fun_name, output_dir=None):
-    """Render the CFG of ``fun_name`` from assembly file ``a_asm``.
+def _output_paths(default_stem, output_dir, output):
+    """Return (dot_path, svg_path).  ``output`` (``NAME``, ``NAME.svg`` or
+    ``NAME.dot``, possibly with directories) gives ``NAME.dot`` and
+    ``NAME.svg``; otherwise ``default_stem`` (a Path) is used, moved into
+    ``output_dir`` if given.  Missing parent directories are created."""
+    if output is not None:
+        stem = Path(output)
+        if stem.suffix in ('.svg', '.dot'):
+            stem = stem.with_suffix('')
+    else:
+        stem = default_stem
+        if output_dir is not None:
+            stem = Path(output_dir) / stem.name
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    return (stem.parent / (stem.name + '.dot'),
+            stem.parent / (stem.name + '.svg'))
 
-    Writes ``<stem>_<fun_name>.dot`` and ``<stem>_<fun_name>.svg`` next to
-    the assembly file (or in ``output_dir`` if given).
 
-    Returns an ``IPython.display.SVG`` instance when IPython is available,
-    so the SVG renders inline in a Jupyter notebook.  Otherwise returns the
-    path to the SVG file as a string.
-    """
+def _render_fun(a_asm, fun_name, output_dir=None, output=None):
     a_asm = Path(a_asm)
-    out_dir = Path(output_dir) if output_dir is not None else a_asm.parent
-
     lines, fmt = _read_asm(a_asm)
     blocks, edges, label = _analyze(lines, fmt, fun_name, src=a_asm)
-
-    dot_path = out_dir / "{}_{}.dot".format(a_asm.stem, fun_name)
-    svg_path = out_dir / "{}_{}.svg".format(a_asm.stem, fun_name)
+    dot_path, svg_path = _output_paths(
+        a_asm.parent / "{}_{}".format(a_asm.stem, fun_name), output_dir, output)
     _write_dot(blocks, edges, dot_path, title=label)
     _render_svg(dot_path, svg_path)
-    return _svg_result(svg_path)
+    return svg_path
 
 
-def vis_asm_file(a_asm, output_dir=None):
-    """Render every function in ``a_asm`` into a single combined CFG.
-
-    Discovers every function defined in the file and emits one DOT file
-    (``<stem>.dot``) and one SVG (``<stem>.svg``) in which each function is
-    drawn as its own labelled cluster.
-
-    Returns an ``IPython.display.SVG`` instance when IPython is available,
-    so the SVG renders inline in a Jupyter notebook.  Otherwise returns the
-    path to the SVG file as a string.
-    """
+def _render_file(a_asm, output_dir=None, output=None):
     a_asm = Path(a_asm)
-    out_dir = Path(output_dir) if output_dir is not None else a_asm.parent
-
     lines, fmt = _read_asm(a_asm)
     names = _list_functions(lines, fmt)
     funs = []
     for name in names:
         blocks, edges, label = _analyze(lines, fmt, name, src=a_asm)
         funs.append((name, blocks, edges, label))
-
-    dot_path = out_dir / "{}.dot".format(a_asm.stem)
-    svg_path = out_dir / "{}.svg".format(a_asm.stem)
+    dot_path, svg_path = _output_paths(
+        a_asm.parent / a_asm.stem, output_dir, output)
     _write_dot_multi(funs, dot_path, title=a_asm.stem)
     _render_svg(dot_path, svg_path)
-    return _svg_result(svg_path)
+    return svg_path
+
+
+def vis_asm_fun(a_asm, fun_name, output_dir=None, output=None):
+    """Render the CFG of ``fun_name`` from assembly file ``a_asm``.
+
+    Writes ``<stem>_<fun_name>.dot`` and ``<stem>_<fun_name>.svg`` next to
+    the assembly file (or in ``output_dir`` if given).  If ``output`` is
+    given (``NAME`` or ``NAME.svg``), writes ``NAME.dot`` and ``NAME.svg``
+    instead.
+
+    Returns an ``IPython.display.SVG`` instance when IPython is available,
+    so the SVG renders inline in a Jupyter notebook.  Otherwise returns the
+    path to the SVG file as a string.
+    """
+    return _svg_result(_render_fun(a_asm, fun_name, output_dir, output))
+
+
+def vis_asm_file(a_asm, output_dir=None, output=None):
+    """Render every function in ``a_asm`` into a single combined CFG.
+
+    Discovers every function defined in the file and emits one DOT file
+    (``<stem>.dot``) and one SVG (``<stem>.svg``) in which each function is
+    drawn as its own labelled cluster (``NAME.dot`` and ``NAME.svg`` if
+    ``output`` is given).
+
+    Returns an ``IPython.display.SVG`` instance when IPython is available,
+    so the SVG renders inline in a Jupyter notebook.  Otherwise returns the
+    path to the SVG file as a string.
+    """
+    return _svg_result(_render_file(a_asm, output_dir, output))
 
 
 # ---------------------------------------------------------------------------
@@ -854,9 +877,10 @@ def vis_asm_file(a_asm, output_dir=None):
 # ---------------------------------------------------------------------------
 
 def main(argv=None):
-    """CLI entry point: ``vis-asm <asm_file> [<function>] [-o DIR]``.
+    """CLI entry point: ``vis-asm <asm_file> [<function>] [-o NAME]``.
 
     If ``<function>`` is omitted, every function in the file is visualized.
+    Prints the path of the SVG file written.
     """
     import argparse
 
@@ -877,19 +901,18 @@ def main(argv=None):
              'if omitted, every function in the file is visualized',
     )
     parser.add_argument(
-        '-o', '--output-dir', default=None,
-        help='directory for the .dot and .svg output '
-             '(default: alongside the assembly file)',
+        '-o', '--output', default=None, metavar='NAME',
+        help='write NAME.dot and NAME.svg (NAME may end with .svg and '
+             'may include directories, which are created if missing; '
+             'default: <asm_stem>_<function> next to the assembly file)',
     )
     args = parser.parse_args(argv)
 
     if args.function is None:
-        result = vis_asm_file(args.asm_file, output_dir=args.output_dir)
+        svg_path = _render_file(args.asm_file, output=args.output)
     else:
-        result = vis_asm_fun(
-            args.asm_file, args.function, output_dir=args.output_dir)
-    if isinstance(result, str):
-        print(result)
+        svg_path = _render_fun(args.asm_file, args.function, output=args.output)
+    print(svg_path)
 
 
 if __name__ == '__main__':
