@@ -149,12 +149,50 @@ def _find_go_function(lines, fun_name):
     return None, None, None
 
 
+_DEMANGLE_CACHE = {}
+
+
+def _demangled_name(symbol):
+    """The name part of the demangled ``symbol`` (``chase<1>`` for
+    ``_Z5chaseILi1EEvPKlS1_lPl``, i.e. without the return type and the
+    parameter list), using ``c++filt``.  ``None`` if it cannot be demangled."""
+    if symbol in _DEMANGLE_CACHE:
+        return _DEMANGLE_CACHE[symbol]
+    name = None
+    if symbol.startswith('_Z') and shutil.which('c++filt') is not None:
+        r = subprocess.run(['c++filt', symbol], capture_output=True, text=True)
+        dem = r.stdout.strip()
+        if r.returncode == 0 and dem and dem != symbol:
+            # cut the parameter list at the first top-level '(' and the
+            # return type at the last top-level space
+            depth, cut, last_space = 0, len(dem), -1
+            for k, ch in enumerate(dem):
+                if ch == '<':
+                    depth += 1
+                elif ch == '>':
+                    depth -= 1
+                elif depth == 0 and ch == '(':
+                    cut = k
+                    break
+                elif depth == 0 and ch == ' ':
+                    last_space = k
+            name = dem[last_space + 1:cut] if last_space < cut else dem[:cut]
+    _DEMANGLE_CACHE[symbol] = name
+    return name
+
+
 def _mangled_name_matches(symbol, fun_name):
     """True if PTX/SASS ``symbol`` (often an Itanium-mangled C++ name such as
     ``_Z10sum_kernelPllS_``) is ``fun_name``: either exactly, or its first
-    identifier after ``_Z`` / ``_ZN`` is ``fun_name``."""
+    identifier after ``_Z`` / ``_ZN`` is ``fun_name``, or (when ``fun_name``
+    has ``<`` or ``::``, e.g. ``chase<1>``) its demangled name is ``fun_name``."""
     if symbol == fun_name:
         return True
+    if '<' in fun_name or '::' in fun_name:
+        # a template instance (``chase<1>``) or a qualified name: compare
+        # with the demangled name, ignoring spaces
+        dem = _demangled_name(symbol)
+        return dem is not None and dem.replace(' ', '') == fun_name.replace(' ', '')
     m = re.match(r'^_ZN?(\d+)', symbol)
     if not m:
         return False
