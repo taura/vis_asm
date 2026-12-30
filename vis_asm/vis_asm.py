@@ -149,8 +149,8 @@ def _find_go_function(lines, fun_name):
     return None, None, None
 
 
-def _sass_name_matches(symbol, fun_name):
-    """True if SASS ``symbol`` (usually an Itanium-mangled C++ name such as
+def _mangled_name_matches(symbol, fun_name):
+    """True if PTX/SASS ``symbol`` (often an Itanium-mangled C++ name such as
     ``_Z10sum_kernelPllS_``) is ``fun_name``: either exactly, or its first
     identifier after ``_Z`` / ``_ZN`` is ``fun_name``."""
     if symbol == fun_name:
@@ -168,7 +168,7 @@ def _find_sass_function(lines, fun_name):
     ``Function :`` header up to the next header (or ``.....`` padding)."""
     for i, line in enumerate(lines):
         m = _SASS_FUNC_RE.match(line)
-        if not m or not _sass_name_matches(m.group(1), fun_name):
+        if not m or not _mangled_name_matches(m.group(1), fun_name):
             continue
         end = len(lines)
         for j in range(i + 1, len(lines)):
@@ -185,7 +185,7 @@ def _find_ptx_function(lines, fun_name):
     the ``{`` after its header and the matching ``}`` at column 0."""
     for i, line in enumerate(lines):
         m = _PTX_FUNC_RE.match(line)
-        if not m or m.group(1) != fun_name:
+        if not m or not _mangled_name_matches(m.group(1), fun_name):
             continue
         # skip a forward declaration (the header followed by ``;`` rather
         # than ``{``), which PTX emits at the top of the file
@@ -198,7 +198,7 @@ def _find_ptx_function(lines, fun_name):
         end = start + 1
         while end < len(lines) and lines[end] != '}':
             end += 1
-        return start + 1, end, fun_name
+        return start + 1, end, m.group(1)
     return None, None, None
 
 
