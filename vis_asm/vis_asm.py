@@ -3,8 +3,9 @@ vis_asm: Visualize the control-flow graph (CFG) of a function in an
 assembly file.
 
 Given an assembly file produced by Go (``go tool objdump -gnu``), Julia,
-OCaml (``ocamlopt -S``), Rust (``rustc --emit asm``), C/C++ (``-S``), or
-NVIDIA PTX (e.g. ``clang --offload-device-only -S``), and the function
+OCaml (``ocamlopt -S``), Rust (``rustc --emit asm``), C/C++ (``-S``),
+NVIDIA PTX (e.g. ``clang --offload-device-only -S``), or NVIDIA SASS
+(``cuobjdump -sass``), and the function
 name as it appears in the source code, ``vis_asm`` writes a DOT file and
 renders an SVG showing the CFG of that function.
 
@@ -64,6 +65,20 @@ _PTX_BRA_RE = re.compile(r'^\s*(@!?%\w+\s+)?bra(?:\.uni)?\s+([^\s;]+)\s*;?\s*$')
 _PTX_FUNC_RE = re.compile(
     r'^(?:\.(?:visible|weak)\s+)?\.(?:func|entry)\s+(?:\([^)]*\)\s*)?([\w$]+)')
 
+# NVIDIA SASS (``cuobjdump -sass``): function header and instruction line
+#   "        /*0040*/   @!P0 BRA 0x910 ;   /* 0x0000000800288947 */"
+# (each instruction is followed by a line holding only the rest of its
+# encoding, which the instruction regex does not match).
+_SASS_FUNC_RE = re.compile(r'^\s*Function\s*:\s*(\S+)')
+_SASS_INSN_RE = re.compile(
+    r'^\s*/\*([0-9a-fA-F]+)\*/\s+(.*?)\s*;?\s*(?:/\*[^*]*\*/)?\s*$')
+# SASS branch: [@[!]P|UP] BRA[.mods] [cond-operand,] 0xTARGET
+_SASS_BRA_RE = re.compile(
+    r'^(@!?U?P\w*\s+)?BRA(\.[\w.]+)?\s+(?:([^,]+),\s*)?(0x[0-9a-fA-F]+)\s*$')
+# SASS predicated exit (``@!P0 EXIT``): leaves the kernel for some threads,
+# so it ends a block with a fall-through edge.
+_SASS_PRED_EXIT_RE = re.compile(r'^@!?U?P\w*\s+(EXIT|RET)\b')
+
 # Go's objdump line: "  src:line<TAB>0xaddr<TAB>bytes<TAB>INSTR<TAB>// gnu"
 _GO_INSN_RE = re.compile(r'^\s+\S+\s+(0x[0-9a-f]+)\s+[0-9a-f]+\s+(.+?)\s*$')
 _GO_TEXT_RE = re.compile(r'^TEXT\s+(.+?)\(SB\)')
@@ -90,6 +105,8 @@ _OCAML_PREFIX_RE = re.compile(r'^(caml[A-Z][A-Za-z0-9_]*)\.')
 
 def _detect_format(lines):
     for line in lines[:400]:
+        if _SASS_FUNC_RE.match(line) or re.match(r'^\s*code for sm_', line):
+            return 'sass'
         if line.startswith('TEXT '):
             return 'go'
         if _OCAML_PREFIX_RE.match(line):
@@ -132,6 +149,37 @@ def _find_go_function(lines, fun_name):
     return None, None, None
 
 
+def _sass_name_matches(symbol, fun_name):
+    """True if SASS ``symbol`` (usually an Itanium-mangled C++ name such as
+    ``_Z10sum_kernelPllS_``) is ``fun_name``: either exactly, or its first
+    identifier after ``_Z`` / ``_ZN`` is ``fun_name``."""
+    if symbol == fun_name:
+        return True
+    m = re.match(r'^_ZN?(\d+)', symbol)
+    if not m:
+        return False
+    n = int(m.group(1))
+    begin = m.end()
+    return symbol[begin:begin + n] == fun_name
+
+
+def _find_sass_function(lines, fun_name):
+    """Return (start, end, label) for a SASS function: the lines after its
+    ``Function :`` header up to the next header (or ``.....`` padding)."""
+    for i, line in enumerate(lines):
+        m = _SASS_FUNC_RE.match(line)
+        if not m or not _sass_name_matches(m.group(1), fun_name):
+            continue
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            if (_SASS_FUNC_RE.match(lines[j]) or lines[j].strip().startswith('.....')
+                    or lines[j].startswith('Fatbin ')):
+                end = j
+                break
+        return i + 1, end, m.group(1)
+    return None, None, None
+
+
 def _find_ptx_function(lines, fun_name):
     """Return (start, end, label) for a PTX function: the lines between
     the ``{`` after its header and the matching ``}`` at column 0."""
@@ -139,9 +187,14 @@ def _find_ptx_function(lines, fun_name):
         m = _PTX_FUNC_RE.match(line)
         if not m or m.group(1) != fun_name:
             continue
+        # skip a forward declaration (the header followed by ``;`` rather
+        # than ``{``), which PTX emits at the top of the file
         start = i
-        while start < len(lines) and lines[start] != '{':
+        while (start < len(lines) and lines[start] != '{'
+               and not lines[start].rstrip().endswith(';')):
             start += 1
+        if start >= len(lines) or lines[start] != '{':
+            continue
         end = start + 1
         while end < len(lines) and lines[end] != '}':
             end += 1
@@ -231,6 +284,12 @@ def _parse_go_items(fun_lines):
         text = _resolve_arm_pc_rel(text, addr)
         insns.append((addr, text))
 
+    return _items_from_addr_insns(insns)
+
+
+def _items_from_addr_insns(insns):
+    """Turn (addr, text) pairs into items, emitting a label at the function
+    entry and at every address that a branch targets."""
     if not insns:
         return []
 
@@ -251,6 +310,35 @@ def _parse_go_items(fun_lines):
             items.append(('label', addr))
         items.append(('insn', addr, text))
     return items
+
+
+def _parse_sass_items(fun_lines):
+    """Parse SASS function lines (``cuobjdump -sass``).
+
+    Like Go, SASS has no labels: addresses (normalised to ``0x<hex>``) of the
+    entry and of branch targets become labels.  The trailing ``BRA`` to
+    itself and ``NOP`` padding after the final ``EXIT`` are dropped.
+    """
+    insns = []
+    for line in fun_lines:
+        m = _SASS_INSN_RE.match(line)
+        if not m:
+            continue
+        addr = '0x{:x}'.format(int(m.group(1), 16))
+        text = m.group(2).strip()
+        mb = _SASS_BRA_RE.match(text)
+        if mb:  # normalise the target the same way as addresses
+            tgt = '0x{:x}'.format(int(mb.group(4), 16))
+            text = text[:mb.start(4)] + tgt + text[mb.end(4):]
+        insns.append((addr, text))
+    while insns:
+        addr, text = insns[-1]
+        mb = _SASS_BRA_RE.match(text)
+        if text == 'NOP' or (mb and not mb.group(1) and mb.group(4) == addr):
+            insns.pop()
+        else:
+            break
+    return _items_from_addr_insns(insns)
 
 
 _TRAIL_SLASH_COMMENT = re.compile(r'\s*//.*$')
@@ -313,6 +401,8 @@ def _ends_block(instr):
     if _RET_RE.match(instr):
         return True
     if _ARM_BR_RE.match(instr):
+        return True
+    if _SASS_PRED_EXIT_RE.match(instr):
         return True
     return _get_jump(instr) is not None
 
@@ -390,6 +480,12 @@ def _get_jump(instr):
     """
     if instr is None:
         return None
+    m = _SASS_BRA_RE.match(instr)
+    if m:
+        # conditional if predicated (``@P0 BRA``), or with a condition
+        # operand / modifier such as ``BRA.DIV UR4, 0x...``
+        is_cond = bool(m.group(1) or m.group(3) or m.group(2))
+        return (is_cond, m.group(4))
     m = _PTX_BRA_RE.match(instr)
     if m:
         return (m.group(1) is not None, m.group(2))
@@ -432,6 +528,10 @@ def _build_edges(blocks):
             continue
         if last is not None and _ARM_BR_RE.match(last):
             continue  # indirect branch: no statically resolvable target
+        if last is not None and _SASS_PRED_EXIT_RE.match(last):
+            if i + 1 < len(blocks):  # threads that did not exit go on
+                edges.append((b['id'], blocks[i + 1]['id'], 'F'))
+            continue
         jinfo = _get_jump(last)
         if jinfo is None:
             if i + 1 < len(blocks):
@@ -600,6 +700,12 @@ def _list_functions(lines, fmt):
             if m and m.group(1) not in seen:
                 seen.add(m.group(1))
                 names.append(m.group(1))
+    elif fmt == 'sass':
+        for line in lines:
+            m = _SASS_FUNC_RE.match(line)
+            if m and m.group(1) not in seen:
+                seen.add(m.group(1))
+                names.append(m.group(1))
     elif fmt == 'ptx':
         for line in lines:
             m = _PTX_FUNC_RE.match(line)
@@ -634,6 +740,8 @@ def _analyze(lines, fmt, fun_name, src=None):
         start, end, label = _find_go_function(lines, fun_name)
     elif fmt == 'ptx':
         start, end, label = _find_ptx_function(lines, fun_name)
+    elif fmt == 'sass':
+        start, end, label = _find_sass_function(lines, fun_name)
     else:
         start, end, label = _find_gas_function(lines, fun_name, fmt)
     if start is None:
@@ -641,7 +749,12 @@ def _analyze(lines, fmt, fun_name, src=None):
             "Function {!r} not found in {} (format={})".format(
                 fun_name, src if src is not None else '<input>', fmt))
     fun_lines = lines[start:end]
-    items = _parse_go_items(fun_lines) if fmt == 'go' else _parse_gas_items(fun_lines)
+    if fmt == 'go':
+        items = _parse_go_items(fun_lines)
+    elif fmt == 'sass':
+        items = _parse_sass_items(fun_lines)
+    else:
+        items = _parse_gas_items(fun_lines)
     blocks = _build_blocks(items)
     edges = _build_edges(blocks)
     return blocks, edges, label
@@ -717,7 +830,8 @@ def main(argv=None):
     parser.add_argument(
         'asm_file',
         help='assembly file (Go `objdump -gnu`, OCaml `-S`, Julia, '
-             'Rust `--emit asm`, C/C++ `-S`, or NVIDIA PTX)',
+             'Rust `--emit asm`, C/C++ `-S`, NVIDIA PTX, or NVIDIA SASS '
+             '`cuobjdump -sass`)',
     )
     parser.add_argument(
         'function', nargs='?', default=None,

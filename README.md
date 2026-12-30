@@ -2,7 +2,7 @@
 
 Visualize the control-flow graph (CFG) of a function in an assembly file
 produced by the Go, Julia, OCaml, Rust, or C/C++ compiler (x86-64 or
-AArch64), or of a GPU function in NVIDIA PTX.
+AArch64), or of a GPU function in NVIDIA PTX or SASS (`cuobjdump -sass`).
 
 Given the function name as it appears in the source code, `vis_asm` writes a
 DOT file and renders an SVG of the CFG.
@@ -25,6 +25,16 @@ Reproduce with:
 
 ```bash
 vis-asm examples/rs/template.s gcd1
+```
+
+For SASS, disassemble a cubin (or an executable) with `cuobjdump -sass`
+and give the kernel name as in the source (the mangled name, e.g.
+`_Z10sum_kernelPllS_`, also works):
+
+```bash
+nvcc -O3 -arch=sm_90 -cubin sum.cu -o sum.cubin
+cuobjdump -sass sum.cubin > sum.sass
+vis-asm sum.sass sum_kernel
 ```
 
 ## Requirements
